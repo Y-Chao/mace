@@ -7,6 +7,9 @@ __pycache__/
 build/
 *.egg-info/
 
+# superpowers design specs (local only, not for remote)
+docs/superpowers/
+
 # pytest
 .pytest_cache/
 
