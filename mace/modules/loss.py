@@ -160,6 +160,47 @@ def mean_cosine_distance_forces(
 
 
 # ------------------------------------------------------------------------------
+# Relative Forces Loss
+# ------------------------------------------------------------------------------
+
+
+def mean_relative_squared_error_forces(
+    ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+) -> torch.Tensor:
+    r"""Per-atom relative squared error of forces.
+
+    For each atom *i*:
+
+        L_i = ‖F_ref_i − F_pred_i‖² / (‖F_ref_i‖² + ε)
+
+    This directly penalizes the relative error  σ_i / ‖F_ref_i‖, which corresponds
+    to reducing the effective ``b`` (scatter) parameter in force parity plots.
+    Small reference forces receive relative-precision constraints that would be
+    lost in an absolute MSE.
+
+    The loss is dimensionless and aggregated with the usual config- / forces-weight
+    and DDP-aware reduction.
+    """
+    configs_weight = torch.repeat_interleave(
+        ref.weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+    configs_forces_weight = torch.repeat_interleave(
+        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+
+    err_sq_norm = torch.sum(
+        torch.square(ref["forces"] - pred["forces"]), dim=-1
+    )  # [n_atoms]
+    ref_norm_sq = torch.sum(
+        torch.square(ref["forces"]), dim=-1
+    )  # [n_atoms]
+    rel_err = err_sq_norm / (ref_norm_sq + 1e-8)  # [n_atoms], dimensionless
+
+    raw_loss = configs_weight * configs_forces_weight * rel_err
+    return reduce_loss(raw_loss, ddp)
+
+
+# ------------------------------------------------------------------------------
 # Dipole Loss Function
 # ------------------------------------------------------------------------------
 
@@ -189,6 +230,59 @@ def weighted_mean_squared_error_polarizability(
     num_atoms = (ref.ptr[1:] - ref.ptr[:-1]).view(-1, 1, 1)  # [n_graphs,1]
     raw_loss = torch.square(
         (ref["polarizability"].view(-1, 3, 3) - pred["polarizability"]) / num_atoms
+    )
+    return reduce_loss(raw_loss, ddp)
+
+
+# ------------------------------------------------------------------------------
+# Force-Norm-Weighted Cosine Distance (adaptive per-atom cosine weight)
+# ------------------------------------------------------------------------------
+
+
+def mean_force_norm_weighted_cosine_distance(
+    ref: Batch,
+    pred: TensorDict,
+    alpha: float = 1.0,
+    ddp: Optional[bool] = None,
+) -> torch.Tensor:
+    r"""Per-atom cosine distance modulated by the force-norm ratio.
+
+    The modulation weight for atom *i* is:
+
+        w_i = exp(α · (1 − r_i))      where  r_i = ‖F_pred_i‖ / (‖F_ref_i‖ + ε)
+
+    * When  r_i < 1  (predicted magnitude is *smaller* than reference) →
+      w_i > 1, so the cosine-direction penalty is **amplified**.
+    * When  r_i > 1  (predicted magnitude is *larger* than reference) →
+      w_i < 1, so the cosine-direction penalty is **suppressed** towards zero.
+
+    The per-atom loss is then:
+
+        loss_i = w_i · (1 − cos(F_ref_i, F_pred_i))
+
+    aggregated with the usual config- / forces-weight and DDP-aware reduction.
+    """
+    configs_weight = torch.repeat_interleave(
+        ref.weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+    configs_forces_weight = torch.repeat_interleave(
+        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+
+    cos_sim = torch.nn.functional.cosine_similarity(
+        pred["forces"], ref["forces"], dim=-1
+    )  # [n_atoms]; built-in eps guards zero-magnitude forces
+
+    # Per-atom force-norm ratio
+    ref_norm = torch.linalg.vector_norm(ref["forces"], ord=2, dim=-1)  # [n_atoms]
+    pred_norm = torch.linalg.vector_norm(pred["forces"], ord=2, dim=-1)  # [n_atoms]
+    norm_ratio = pred_norm / (ref_norm + 1e-8)  # [n_atoms]; guard div-by-zero
+
+    # Exponential modulation: >1 when r<1 (amplify), <1 when r>1 (suppress)
+    modulation = torch.exp(alpha * (1.0 - norm_ratio))  # [n_atoms]
+
+    raw_loss = (
+        modulation * configs_weight * configs_forces_weight * (1.0 - cos_sim)
     )
     return reduce_loss(raw_loss, ddp)
 
@@ -414,6 +508,156 @@ class WeightedHuberEnergyForcesCosineLoss(torch.nn.Module):
             if ddp:
                 loss_stress = reduce_loss(loss_stress, ddp)
             loss = loss + self.stress_weight * loss_stress
+        return loss
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"cosine_weight={self.cosine_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f})"
+        )
+
+
+class WeightedEnergyForcesNormCosineLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight=1.0,
+        forces_weight=1.0,
+        cosine_weight=1.0,
+        stress_weight=0.0,
+        force_norm_alpha=1.0,
+    ) -> None:
+        super().__init__()
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "cosine_weight",
+            torch.tensor(cosine_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+        self.force_norm_alpha = force_norm_alpha
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        loss_energy = weighted_mean_squared_error_energy(ref, pred, ddp)
+        loss_forces = mean_squared_error_forces(ref, pred, ddp)
+        loss_cosine = mean_force_norm_weighted_cosine_distance(
+            ref, pred, alpha=self.force_norm_alpha, ddp=ddp
+        )
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+            + self.cosine_weight * loss_cosine
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss = loss + self.stress_weight * weighted_mean_squared_stress(
+                ref, pred, ddp
+            )
+        return loss
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"cosine_weight={self.cosine_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f}, "
+            f"force_norm_alpha={self.force_norm_alpha:.3f})"
+        )
+
+
+class WeightedEnergyForcesRelativeLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight=1.0,
+        forces_weight=1.0,
+        stress_weight=0.0,
+    ) -> None:
+        super().__init__()
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        loss_energy = weighted_mean_squared_error_energy(ref, pred, ddp)
+        loss_forces = mean_relative_squared_error_forces(ref, pred, ddp)
+        loss = self.energy_weight * loss_energy + self.forces_weight * loss_forces
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss = loss + self.stress_weight * weighted_mean_squared_stress(
+                ref, pred, ddp
+            )
+        return loss
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f})"
+        )
+
+
+class WeightedEnergyForcesRelativeCosineLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight=1.0,
+        forces_weight=1.0,
+        cosine_weight=1.0,
+        stress_weight=0.0,
+    ) -> None:
+        super().__init__()
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "cosine_weight",
+            torch.tensor(cosine_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        loss_energy = weighted_mean_squared_error_energy(ref, pred, ddp)
+        loss_forces = mean_relative_squared_error_forces(ref, pred, ddp)
+        loss_cosine = mean_cosine_distance_forces(ref, pred, ddp)
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+            + self.cosine_weight * loss_cosine
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss = loss + self.stress_weight * weighted_mean_squared_stress(
+                ref, pred, ddp
+            )
         return loss
 
     def __repr__(self):
