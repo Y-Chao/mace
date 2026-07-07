@@ -773,8 +773,13 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "cosine",
             "huber_cosine",
             "norm_cosine",
+            "huber_norm_cosine",
+            "conditional_small",
+            "huber_conditional_small",
             "relative",
             "relative_cosine",
+            "huber_relative",
+            "huber_relative_cosine",
         ],
     )
     parser.add_argument(
@@ -804,11 +809,19 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--force_norm_alpha",
-        help="alpha parameter for force-norm-weighted cosine loss (norm_cosine). "
-        "Controls the steepness of the per-atom modulation exp(alpha*(1-||F_pred||/||F_ref||)). "
-        "Larger values amplify the distinction between under- and over-estimated force norms.",
+        help="alpha parameter for force-norm-weighted cosine loss (norm_cosine, "
+        "huber_norm_cosine). Controls the decay rate of the per-atom modulation "
+        "based on the reference force norm ||F_ref||: small forces → amplified "
+        "cosine weight; large forces → suppressed. Higher alpha = faster decay.",
         type=float,
         default=1.0,
+    )
+    parser.add_argument(
+        "--force_norm_decay_type",
+        help="decay function for force-norm-weighted cosine modulation",
+        type=str,
+        choices=["exponential", "inverse", "sigmoid"],
+        default="exponential",
     )
     parser.add_argument(
         "--swa_force_norm_alpha",

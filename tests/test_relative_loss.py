@@ -9,6 +9,8 @@ from mace.modules import (
     WeightedEnergyForcesLoss,
     WeightedEnergyForcesRelativeCosineLoss,
     WeightedEnergyForcesRelativeLoss,
+    WeightedHuberEnergyForcesRelativeCosineLoss,
+    WeightedHuberEnergyForcesRelativeLoss,
 )
 from mace.modules.loss import mean_relative_squared_error_forces
 from mace.tools import AtomicNumberTable, torch_geometric
@@ -304,3 +306,92 @@ def test_relative_cosine_loss_repr():
     rep = repr(loss_fn)
     assert "forces_weight=30.000" in rep
     assert "cosine_weight=5.000" in rep
+
+
+# ---------------------------------------------------------------------------
+# Huber Relative Loss
+# ---------------------------------------------------------------------------
+
+
+def test_huber_relative_loss_runs(batch):
+    """Smoke test: Huber relative loss produces a finite value."""
+    loss_fn = WeightedHuberEnergyForcesRelativeLoss(
+        energy_weight=1.0, forces_weight=1.0, huber_delta=0.01,
+    )
+    pred = {"energy": batch.energy + 0.3, "forces": batch.forces + 0.2}
+    loss = loss_fn(batch, pred).item()
+    assert loss > 0.0
+    assert np.isfinite(loss)
+
+
+def test_huber_relative_loss_forces_weight_adds_term(batch):
+    pred = {"energy": batch.energy, "forces": batch.forces + 0.3}
+    loss_zero = WeightedHuberEnergyForcesRelativeLoss(
+        energy_weight=1.0, forces_weight=0.0, huber_delta=0.01,
+    )(batch, pred).item()
+    loss_w = WeightedHuberEnergyForcesRelativeLoss(
+        energy_weight=1.0, forces_weight=5.0, huber_delta=0.01,
+    )(batch, pred).item()
+    assert loss_w > loss_zero
+
+
+def test_huber_relative_stress_term(batch):
+    loss_fn = WeightedHuberEnergyForcesRelativeLoss(
+        energy_weight=1.0, forces_weight=1.0, stress_weight=10.0, huber_delta=0.01,
+    )
+    pred_exact = {"energy": batch.energy, "forces": batch.forces, "stress": batch.stress}
+    pred_wrong = {"energy": batch.energy, "forces": batch.forces, "stress": batch.stress + 1.0}
+    assert loss_fn(batch, pred_exact).item() == pytest.approx(0.0)
+    assert loss_fn(batch, pred_wrong).item() > 0.0
+
+
+def test_huber_relative_cosine_loss_runs(batch):
+    loss_fn = WeightedHuberEnergyForcesRelativeCosineLoss(
+        energy_weight=1.0, forces_weight=1.0, cosine_weight=1.0, huber_delta=0.01,
+    )
+    pred = {"energy": batch.energy + 0.3, "forces": batch.forces + 0.2}
+    loss = loss_fn(batch, pred).item()
+    assert loss > 0.0
+    assert np.isfinite(loss)
+
+
+def test_huber_relative_cosine_weight_adds_term(batch):
+    pred = {"energy": batch.energy, "forces": batch.forces + 0.3}
+    loss_with = WeightedHuberEnergyForcesRelativeCosineLoss(
+        energy_weight=1.0, forces_weight=1.0, cosine_weight=5.0, huber_delta=0.01,
+    )(batch, pred).item()
+    loss_without = WeightedHuberEnergyForcesRelativeCosineLoss(
+        energy_weight=1.0, forces_weight=1.0, cosine_weight=0.0, huber_delta=0.01,
+    )(batch, pred).item()
+    assert loss_with > loss_without
+
+
+def test_get_loss_fn_huber_relative():
+    from mace.tools.arg_parser import build_default_arg_parser
+    from mace.tools.scripts_utils import get_loss_fn
+
+    parser = build_default_arg_parser()
+    args = parser.parse_args(
+        ["--name", "test", "--loss", "huber_relative",
+         "--forces_weight", "40.0", "--huber_delta", "0.02"]
+    )
+    loss_fn = get_loss_fn(args, dipole_only=False, compute_dipole=False)
+    assert isinstance(loss_fn, WeightedHuberEnergyForcesRelativeLoss)
+    assert loss_fn.forces_weight.item() == pytest.approx(40.0)
+    assert loss_fn.huber_delta == pytest.approx(0.02)
+
+
+def test_get_loss_fn_huber_relative_cosine():
+    from mace.tools.arg_parser import build_default_arg_parser
+    from mace.tools.scripts_utils import get_loss_fn
+
+    parser = build_default_arg_parser()
+    args = parser.parse_args(
+        ["--name", "test", "--loss", "huber_relative_cosine",
+         "--forces_weight", "25.0", "--cosine_weight", "3.0", "--huber_delta", "0.05"]
+    )
+    loss_fn = get_loss_fn(args, dipole_only=False, compute_dipole=False)
+    assert isinstance(loss_fn, WeightedHuberEnergyForcesRelativeCosineLoss)
+    assert loss_fn.forces_weight.item() == pytest.approx(25.0)
+    assert loss_fn.cosine_weight.item() == pytest.approx(3.0)
+    assert loss_fn.huber_delta == pytest.approx(0.05)
