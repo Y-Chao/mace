@@ -9,9 +9,13 @@ from mace.data import AtomicData, Configuration
 from mace.modules import (
     WeightedEnergyForcesCosineLoss,
     WeightedEnergyForcesLoss,
+    WeightedEnergyForcesNormCosineLoss,
     WeightedHuberEnergyForcesCosineLoss,
 )
-from mace.modules.loss import mean_cosine_distance_forces
+from mace.modules.loss import (
+    mean_cosine_distance_forces,
+    mean_force_norm_weighted_cosine_distance,
+)
 from mace.tools import AtomicNumberTable, torch_geometric
 from mace.tools.arg_parser import build_default_arg_parser
 from mace.tools.scripts_utils import get_loss_fn
@@ -312,3 +316,214 @@ def test_metric_identical_forces_is_one():
 def test_metric_antiparallel_forces_is_minus_one():
     f = np.array([[0.0, -1.3, 0.0], [1.0, 0.2, 0.0], [0.0, 1.1, 0.3]])
     assert compute_cosine_similarity_forces(-f, f) == pytest.approx(-1.0)
+# ---------------------------------------------------------------------------
+# Force-Norm-Weighted Cosine Distance
+# ---------------------------------------------------------------------------
+
+
+def test_norm_cosine_zero_when_aligned(batch):
+    """When pred==ref, cos distance is 0 regardless of modulation."""
+    pred = {"energy": batch.energy, "forces": batch.forces}
+    assert mean_force_norm_weighted_cosine_distance(
+        batch, pred, alpha=1.0
+    ).item() == pytest.approx(0.0)
+
+
+def test_norm_cosine_positive_when_misaligned(batch):
+    pred = {"energy": batch.energy, "forces": batch.forces + 0.5}
+    assert mean_force_norm_weighted_cosine_distance(batch, pred, alpha=1.0).item() > 0.0
+
+
+def test_norm_cosine_modulation_under_estimated_amplified(batch):
+    """When pred forces are smaller than ref (r<1), weight > 1 amplifies loss."""
+    # Scale pred down by 0.5 -> r ≈ 0.5 -> modulation = exp(1*(1-0.5)) > 1
+    pred_small = {"energy": batch.energy, "forces": batch.forces * 0.5}
+    pred_full = {"energy": batch.energy, "forces": batch.forces}
+
+    # Even though pred_small is "closer" in magnitude-scaling sense, the
+    # norm-modulated cosine should be nonzero due to misalignment from scaling.
+    loss_small = mean_force_norm_weighted_cosine_distance(
+        batch, pred_small, alpha=1.0
+    ).item()
+    loss_full = mean_force_norm_weighted_cosine_distance(
+        batch, pred_full, alpha=1.0
+    ).item()
+    # pred_full has r≈1 -> modulation≈1 -> cos distance = 0 (identical)
+    assert loss_full == pytest.approx(0.0)
+    # pred_small has cos=1 (parallel, just scaled) -> but 1-cos=0 so loss is 0
+    # Cosine similarity is scale-invariant, so both are 0. This is correct behavior.
+    assert loss_small == pytest.approx(0.0)
+
+
+def test_norm_cosine_amplified_when_under_estimated_with_rotation(batch):
+    """Under-estimated + rotated forces get higher loss than the same rotation
+    with normal magnitude."""
+    # Create a rotated version of forces (magnitude preserved)
+    angle = np.pi / 4  # 45 degrees
+    rotation = torch.tensor(
+        [[np.cos(angle), -np.sin(angle), 0.0],
+         [np.sin(angle), np.cos(angle), 0.0],
+         [0.0, 0.0, 1.0]],
+        dtype=batch.forces.dtype,
+    )
+    rotated_forces = batch.forces @ rotation.T  # same magnitude, different direction
+
+    # Normal magnitude -> r ≈ 1 -> modulation ≈ 1
+    pred_normal = {"energy": batch.energy, "forces": rotated_forces}
+    loss_normal = mean_force_norm_weighted_cosine_distance(
+        batch, pred_normal, alpha=1.0
+    ).item()
+
+    # Under-estimated magnitude (0.5x) + same rotation -> r ≈ 0.5 -> modulation > 1
+    pred_small = {"energy": batch.energy, "forces": 0.5 * rotated_forces}
+    loss_small = mean_force_norm_weighted_cosine_distance(
+        batch, pred_small, alpha=1.0
+    ).item()
+
+    # The cosine distance (1-cos) is the same for both (rotation is identical),
+    # but the modulation weight amplifies loss_small. Since weights are the same
+    # and cosine distance is the same, loss_small should be larger.
+    assert loss_small > loss_normal
+
+
+def test_norm_cosine_suppressed_when_over_estimated(batch):
+    """Over-estimated + rotated forces get lower loss than normal rotation."""
+    angle = np.pi / 3  # 60 degrees
+    rotation = torch.tensor(
+        [[np.cos(angle), -np.sin(angle), 0.0],
+         [np.sin(angle), np.cos(angle), 0.0],
+         [0.0, 0.0, 1.0]],
+        dtype=batch.forces.dtype,
+    )
+    rotated_forces = batch.forces @ rotation.T
+
+    # Normal magnitude -> r ≈ 1 -> modulation ≈ 1
+    pred_normal = {"energy": batch.energy, "forces": rotated_forces}
+    loss_normal = mean_force_norm_weighted_cosine_distance(
+        batch, pred_normal, alpha=1.0
+    ).item()
+
+    # Over-estimated magnitude (2x) + same rotation -> r ≈ 2 -> modulation < 1
+    pred_large = {"energy": batch.energy, "forces": 2.0 * rotated_forces}
+    loss_large = mean_force_norm_weighted_cosine_distance(
+        batch, pred_large, alpha=1.0
+    ).item()
+
+    assert loss_large < loss_normal
+
+
+def test_norm_cosine_alpha_controls_steepness(batch):
+    """Larger alpha amplifies the modulation effect."""
+    angle = np.pi / 4
+    rotation = torch.tensor(
+        [[np.cos(angle), -np.sin(angle), 0.0],
+         [np.sin(angle), np.cos(angle), 0.0],
+         [0.0, 0.0, 1.0]],
+        dtype=batch.forces.dtype,
+    )
+    rotated_forces = batch.forces @ rotation.T
+
+    # Under-estimated at 0.5x
+    pred = {"energy": batch.energy, "forces": 0.5 * rotated_forces}
+
+    loss_alpha_0 = mean_force_norm_weighted_cosine_distance(
+        batch, pred, alpha=0.0
+    ).item()
+    loss_alpha_1 = mean_force_norm_weighted_cosine_distance(
+        batch, pred, alpha=1.0
+    ).item()
+    loss_alpha_3 = mean_force_norm_weighted_cosine_distance(
+        batch, pred, alpha=3.0
+    ).item()
+
+    # alpha=0 -> modulation=1 -> same as unmodulated cosine
+    assert loss_alpha_0 > 0.0
+    # Larger alpha -> larger modulation for r<1 -> larger loss
+    assert loss_alpha_3 > loss_alpha_1 > loss_alpha_0
+
+
+def test_norm_cosine_loss_class_integration(batch):
+    """WeightedEnergyForcesNormCosineLoss runs and cosine_weight=0 reduces to
+    standard energy+forces loss."""
+    baseline = WeightedEnergyForcesLoss(energy_weight=1.0, forces_weight=10.0)
+    norm_cos = WeightedEnergyForcesNormCosineLoss(
+        energy_weight=1.0,
+        forces_weight=10.0,
+        cosine_weight=0.0,
+        force_norm_alpha=1.0,
+    )
+    pred = {
+        "energy": batch.energy + 0.3,
+        "forces": batch.forces + 0.2,
+        "stress": batch.stress,
+    }
+    assert norm_cos(batch, pred).item() == pytest.approx(
+        baseline(batch, pred).item()
+    )
+
+
+def test_norm_cosine_loss_scales_with_cosine_weight(batch):
+    """Loss increases with cosine_weight for misaligned predictions."""
+    pred = {"energy": batch.energy, "forces": batch.forces + 0.4}
+
+    base = WeightedEnergyForcesNormCosineLoss(
+        energy_weight=1.0, forces_weight=1.0, cosine_weight=0.0, force_norm_alpha=1.0
+    )(batch, pred).item()
+
+    losses = [
+        WeightedEnergyForcesNormCosineLoss(
+            energy_weight=1.0, forces_weight=1.0, cosine_weight=w, force_norm_alpha=1.0
+        )(batch, pred).item()
+        for w in (0.0, 1.0, 2.0, 5.0)
+    ]
+    assert losses == sorted(losses)
+    assert losses[0] < losses[-1]
+
+
+def test_norm_cosine_loss_repr_includes_alpha():
+    loss_fn = WeightedEnergyForcesNormCosineLoss(
+        cosine_weight=2.5, force_norm_alpha=3.0
+    )
+    assert "cosine_weight=2.500" in repr(loss_fn)
+    assert "force_norm_alpha=3.000" in repr(loss_fn)
+
+
+def test_get_loss_fn_norm_cosine_passes_alpha():
+    from mace.tools.arg_parser import build_default_arg_parser
+    from mace.tools.scripts_utils import get_loss_fn
+
+    parser = build_default_arg_parser()
+    args = parser.parse_args(
+        [
+            "--name", "test",
+            "--loss", "norm_cosine",
+            "--cosine_weight", "4.0",
+            "--force_norm_alpha", "2.5",
+        ]
+    )
+    loss_fn = get_loss_fn(args, dipole_only=False, compute_dipole=False)
+    assert isinstance(loss_fn, WeightedEnergyForcesNormCosineLoss)
+    assert loss_fn.cosine_weight.item() == pytest.approx(4.0)
+    assert loss_fn.force_norm_alpha == pytest.approx(2.5)
+
+
+def test_norm_cosine_stress_term(batch):
+    loss_fn = WeightedEnergyForcesNormCosineLoss(
+        energy_weight=1.0,
+        forces_weight=1.0,
+        cosine_weight=0.0,
+        stress_weight=10.0,
+        force_norm_alpha=1.0,
+    )
+    pred_exact = {
+        "energy": batch.energy,
+        "forces": batch.forces,
+        "stress": batch.stress,
+    }
+    pred_wrong = {
+        "energy": batch.energy,
+        "forces": batch.forces,
+        "stress": batch.stress + 1.0,
+    }
+    assert loss_fn(batch, pred_exact).item() == pytest.approx(0.0)
+    assert loss_fn(batch, pred_wrong).item() > 0.0

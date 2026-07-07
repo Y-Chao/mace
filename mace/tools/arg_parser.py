@@ -772,6 +772,9 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "l1l2energyforces",
             "cosine",
             "huber_cosine",
+            "norm_cosine",
+            "relative",
+            "relative_cosine",
         ],
     )
     parser.add_argument(
@@ -798,6 +801,22 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         dest="swa_cosine_weight",
+    )
+    parser.add_argument(
+        "--force_norm_alpha",
+        help="alpha parameter for force-norm-weighted cosine loss (norm_cosine). "
+        "Controls the steepness of the per-atom modulation exp(alpha*(1-||F_pred||/||F_ref||)). "
+        "Larger values amplify the distinction between under- and over-estimated force norms.",
+        type=float,
+        default=1.0,
+    )
+    parser.add_argument(
+        "--swa_force_norm_alpha",
+        "--stage_two_force_norm_alpha",
+        help="alpha parameter for force-norm-weighted cosine loss after starting Stage Two (previously called swa)",
+        type=float,
+        default=1.0,
+        dest="swa_force_norm_alpha",
     )
     parser.add_argument(
         "--energy_weight", help="weight of energy loss", type=float, default=1.0
