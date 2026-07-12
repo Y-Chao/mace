@@ -773,6 +773,21 @@ def get_loss_fn(
             stress_weight=args.stress_weight,
             huber_delta=args.huber_delta,
         )
+    elif args.loss == "parallel_perp":
+        loss_fn = modules.WeightedEnergyForcesParallelPerpLoss(
+            energy_weight=args.energy_weight,
+            forces_weight=args.forces_weight,
+            perp_weight=getattr(args, "perp_weight", 1.0),
+            stress_weight=args.stress_weight,
+        )
+    elif args.loss == "huber_parallel_perp":
+        loss_fn = modules.WeightedHuberEnergyForcesParallelPerpLoss(
+            energy_weight=args.energy_weight,
+            forces_weight=args.forces_weight,
+            perp_weight=getattr(args, "perp_weight", 1.0),
+            stress_weight=args.stress_weight,
+            huber_delta=args.huber_delta,
+        )
     elif args.loss == "dipole":
         assert (
             dipole_only is True
@@ -965,6 +980,27 @@ def get_swa(
         )
         logging.info(
             f"Stage Two (after {args.start_swa} epochs) with loss function: {loss_fn_energy}, with energy weight : {args.swa_energy_weight}, forces weight : {args.swa_forces_weight}, cosine weight : {args.swa_cosine_weight}, stress weight : {args.swa_stress_weight} and learning rate : {args.swa_lr}"
+        )
+    elif args.loss == "parallel_perp":
+        loss_fn_energy = modules.WeightedEnergyForcesParallelPerpLoss(
+            energy_weight=args.swa_energy_weight,
+            forces_weight=args.swa_forces_weight,
+            perp_weight=args.swa_perp_weight,
+            stress_weight=args.swa_stress_weight,
+        )
+        logging.info(
+            f"Stage Two (after {args.start_swa} epochs) with loss function: {loss_fn_energy}, with energy weight : {args.swa_energy_weight}, forces weight : {args.swa_forces_weight}, perp weight : {args.swa_perp_weight}, stress weight : {args.swa_stress_weight} and learning rate : {args.swa_lr}"
+        )
+    elif args.loss == "huber_parallel_perp":
+        loss_fn_energy = modules.WeightedHuberEnergyForcesParallelPerpLoss(
+            energy_weight=args.swa_energy_weight,
+            forces_weight=args.swa_forces_weight,
+            perp_weight=args.swa_perp_weight,
+            stress_weight=args.swa_stress_weight,
+            huber_delta=args.huber_delta,
+        )
+        logging.info(
+            f"Stage Two (after {args.start_swa} epochs) with loss function: {loss_fn_energy}, with energy weight : {args.swa_energy_weight}, forces weight : {args.swa_forces_weight}, perp weight : {args.swa_perp_weight}, stress weight : {args.swa_stress_weight} and learning rate : {args.swa_lr}"
         )
     else:
         loss_fn_energy = modules.WeightedEnergyForcesLoss(

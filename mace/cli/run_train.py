@@ -965,6 +965,7 @@ def run(args) -> None:
         plotter=plotter,
         train_sampler=train_sampler,
         rank=rank,
+        use_pcgrad=args.use_pcgrad,
     )
 
     logging.info("")

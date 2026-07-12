@@ -175,6 +175,7 @@ def train(
     distributed_model: Optional[DistributedDataParallel] = None,
     train_sampler: Optional[DistributedSampler] = None,
     rank: Optional[int] = 0,
+    use_pcgrad: bool = False,
 ):
     lowest_loss = np.inf
     valid_loss = np.inf
@@ -232,7 +233,7 @@ def train(
             train_sampler.set_epoch(epoch)
         if "ScheduleFree" in type(optimizer).__name__:
             optimizer.train()
-        train_one_epoch(
+        train_metrics = train_one_epoch(
             model=model,
             loss_fn=loss_fn,
             data_loader=train_loader,
@@ -246,6 +247,7 @@ def train(
             distributed=distributed,
             distributed_model=distributed_model,
             rank=rank,
+            use_pcgrad=use_pcgrad,
         )
         if distributed:
             torch.distributed.barrier()
@@ -280,14 +282,33 @@ def train(
                             valid_loader_name,
                         )
                         if log_wandb:
-                            wandb_log_dict[valid_loader_name] = {
-                                "epoch": epoch,
-                                "valid_loss": valid_loss_head,
-                                "valid_rmse_e_per_atom": eval_metrics[
-                                    "rmse_e_per_atom"
-                                ],
-                                "valid_rmse_f": eval_metrics["rmse_f"],
-                            }
+                            # Current LR
+                            current_lr = optimizer.param_groups[0]["lr"]
+                            wandb_log_dict["lr"] = current_lr
+                            wandb_log_dict["epoch"] = epoch
+                            # --- Training metrics ---
+                            for k, v in train_metrics.items():
+                                wandb_log_dict[f"train_{k}"] = v
+                            # --- Validation metrics ---
+                            wandb_log_dict["valid_loss"] = valid_loss_head
+                            wandb_log_dict["valid_rmse_e_per_atom"] = eval_metrics.get(
+                                "rmse_e_per_atom"
+                            )
+                            wandb_log_dict["valid_rmse_f"] = eval_metrics.get(
+                                "rmse_f"
+                            )
+                            wandb_log_dict["valid_cos_sim_f"] = eval_metrics.get(
+                                "cos_sim_f"
+                            )
+                            # Per-term validation losses
+                            for key_suffix in [
+                                "loss_energy", "loss_forces", "loss_forces_mse",
+                                "loss_direction", "loss_stress",
+                            ]:
+                                if key_suffix in eval_metrics:
+                                    wandb_log_dict[f"valid_{key_suffix}"] = (
+                                        eval_metrics[key_suffix]
+                                    )
                 if plotter and epoch % plotter.plot_frequency == 0:
                     try:
                         plotter.plot(epoch, model_to_evaluate, rank)
@@ -364,8 +385,12 @@ def train_one_epoch(
     distributed: bool,
     distributed_model: Optional[DistributedDataParallel] = None,
     rank: Optional[int] = 0,
-) -> None:
+    use_pcgrad: bool = False,
+) -> Dict[str, float]:
+    """Run one training epoch. Returns dict of epoch-averaged metrics."""
     model_to_train = model if distributed_model is None else distributed_model
+    epoch_metrics = {}  # accumulated per-term sums
+    n_batches = 0
 
     if isinstance(optimizer, LBFGS):
         _, opt_metrics = take_step_lbfgs(
@@ -384,6 +409,11 @@ def train_one_epoch(
         opt_metrics["epoch"] = epoch
         if rank == 0:
             logger.log(opt_metrics)
+        # Accumulate for LBFGS too
+        for k, v in opt_metrics.items():
+            if k.startswith("loss") and isinstance(v, (int, float)):
+                epoch_metrics[k] = epoch_metrics.get(k, 0.0) + v
+        n_batches = 1
     else:
         for batch in data_loader:
             _, opt_metrics = take_step(
@@ -395,11 +425,26 @@ def train_one_epoch(
                 output_args=output_args,
                 max_grad_norm=max_grad_norm,
                 device=device,
+                use_pcgrad=use_pcgrad,
             )
             opt_metrics["mode"] = "opt"
             opt_metrics["epoch"] = epoch
             if rank == 0:
                 logger.log(opt_metrics)
+            # Accumulate metrics
+            for k, v in opt_metrics.items():
+                if k.startswith("loss") and isinstance(v, (int, float)):
+                    epoch_metrics[k] = epoch_metrics.get(k, 0.0) + v
+                elif k == "cos_grad_F_dir" and isinstance(v, (int, float)):
+                    epoch_metrics[k] = epoch_metrics.get(k, 0.0) + v
+            n_batches += 1
+
+    # Average over batches
+    if n_batches > 0:
+        for k in list(epoch_metrics.keys()):
+            epoch_metrics[k] /= n_batches
+
+    return epoch_metrics
 
 
 def take_step(
@@ -411,6 +456,7 @@ def take_step(
     output_args: Dict[str, bool],
     max_grad_norm: Optional[float],
     device: torch.device,
+    use_pcgrad: bool = False,
 ) -> Tuple[float, Dict[str, Any]]:
     start_time = time.time()
     batch = batch.to(device)
@@ -432,18 +478,111 @@ def take_step(
 
         return loss
 
-    loss = closure()
+    cos_sim = None
+    terms = None
+    if hasattr(loss_fn, "get_terms"):
+        # --- Get per-term losses for logging (and optionally PCGrad) -------
+        optimizer.zero_grad(set_to_none=True)
+        output = model(
+            batch_dict,
+            training=True,
+            compute_force=output_args["forces"],
+            compute_virials=output_args["virials"],
+            compute_stress=output_args["stress"],
+        )
+        terms = loss_fn.get_terms(pred=output, ref=batch)
+
+        params = [p for p in model.parameters() if p.requires_grad]
+
+        # Identify which terms to conflict-resolve: forces_mse vs direction
+        L_forces_mse = terms.get("forces_mse")
+        L_direction = terms.get("direction")
+
+        grad_F_valid = None
+        grad_dir_valid = None
+        valid_params = None
+        proj_factor = None
+        if use_pcgrad and L_forces_mse is not None and L_direction is not None:
+            # Compute per-term gradients w.r.t. all parameters
+            grad_F_all = torch.autograd.grad(
+                L_forces_mse, params, retain_graph=True, allow_unused=True
+            )
+            grad_dir_all = torch.autograd.grad(
+                L_direction, params, retain_graph=True, allow_unused=True
+            )
+
+            # Only consider parameters that receive gradients from BOTH terms
+            valid_params = []
+            grad_F_valid = []
+            grad_dir_valid = []
+            for p, g_F, g_dir in zip(params, grad_F_all, grad_dir_all):
+                if g_F is not None and g_dir is not None:
+                    valid_params.append(p)
+                    grad_F_valid.append(g_F)
+                    grad_dir_valid.append(g_dir)
+
+            if valid_params:
+                g_F_flat = torch.cat(
+                    [g.contiguous().view(-1) for g in grad_F_valid]
+                )
+                g_dir_flat = torch.cat(
+                    [g.contiguous().view(-1) for g in grad_dir_valid]
+                )
+
+                dot = torch.dot(g_F_flat, g_dir_flat)
+                norm_F_sq = torch.dot(g_F_flat, g_F_flat) + 1e-8
+                norm_dir_sq = torch.dot(g_dir_flat, g_dir_flat) + 1e-8
+                cos_sim = (dot / torch.sqrt(norm_F_sq * norm_dir_sq)).item()
+
+                if cos_sim < 0:
+                    proj_factor = dot / norm_F_sq  # scalar
+
+        # Compute total loss and do backward
+        total_loss = None
+        for key in ["energy", "forces", "stress"]:
+            term = terms.get(key)
+            if term is not None and isinstance(term, torch.Tensor):
+                total_loss = term if total_loss is None else total_loss + term
+        if total_loss is None:
+            # Fallback to standard forward
+            total_loss = loss_fn(pred=output, ref=batch)
+        loss = total_loss
+        total_loss.backward()
+
+        # PCGrad adjustment: if conflict detected, fix the gradients
+        if proj_factor is not None and valid_params:
+            for p, g_F_p in zip(valid_params, grad_F_valid):
+                if p.grad is not None:
+                    # g_new = g_total - proj_factor * g_F
+                    # (Equivalent to: g_F + PCGrad(g_dir, g_F))
+                    p.grad -= proj_factor * g_F_p
+
+        if max_grad_norm is not None:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_grad_norm)
+
+        total_loss_val = loss
+    else:
+        # --- Standard path (no get_terms) -----------------------------------
+        total_loss_val = closure()
+
     optimizer.step()
 
     if ema is not None:
         ema.update()
 
     loss_dict = {
-        "loss": to_numpy(loss),
+        "loss": to_numpy(total_loss_val),
         "time": time.time() - start_time,
     }
+    if cos_sim is not None:
+        loss_dict["cos_grad_F_dir"] = cos_sim
+    # Include per-term losses when available
+    if terms is not None:
+        for key, term in terms.items():
+            if isinstance(term, torch.Tensor):
+                loss_dict[f"loss_{key}"] = to_numpy(term)
 
-    return loss, loss_dict
+    return total_loss_val, loss_dict
 
 
 def take_step_lbfgs(
@@ -593,8 +732,16 @@ class MACELoss(Metric):
     def __init__(self, loss_fn: torch.nn.Module):
         super().__init__()
         self.loss_fn = loss_fn
+        self._has_get_terms = hasattr(loss_fn, "get_terms")
         self.add_state("total_loss", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("num_data", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        # Per-term validation loss accumulators
+        self.add_state("term_loss_energy", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("term_loss_forces", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("term_loss_forces_mse", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("term_loss_direction", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("term_loss_stress", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("term_count", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("E_computed", default=torch.tensor(0.0), dist_reduce_fx="sum")
         self.add_state("delta_es", default=[], dist_reduce_fx="cat")
         self.add_state("delta_es_per_atom", default=[], dist_reduce_fx="cat")
@@ -627,6 +774,21 @@ class MACELoss(Metric):
         loss = self.loss_fn(pred=output, ref=batch)
         self.total_loss += loss
         self.num_data += batch.num_graphs
+
+        # Accumulate per-term validation losses when available
+        if self._has_get_terms:
+            terms = self.loss_fn.get_terms(pred=output, ref=batch)
+            self.term_count += 1.0
+            if "energy" in terms:
+                self.term_loss_energy += terms["energy"].detach()
+            if "forces" in terms:
+                self.term_loss_forces += terms["forces"].detach()
+            if "forces_mse" in terms:
+                self.term_loss_forces_mse += terms["forces_mse"].detach()
+            if "direction" in terms:
+                self.term_loss_direction += terms["direction"].detach()
+            if "stress" in terms:
+                self.term_loss_stress += terms["stress"].detach()
 
         if output.get("energy") is not None and batch.energy is not None:
             self.delta_es.append(batch.energy - output["energy"])
@@ -716,6 +878,14 @@ class MACELoss(Metric):
 
         aux = defaultdict(NoneMultiply)
         aux["loss"] = to_numpy(self.total_loss / self.num_data).item()
+        # Per-term validation losses
+        if self._has_get_terms and self.term_count > 0:
+            aux["loss_energy"] = to_numpy(self.term_loss_energy / self.term_count).item()
+            aux["loss_forces"] = to_numpy(self.term_loss_forces / self.term_count).item()
+            aux["loss_forces_mse"] = to_numpy(self.term_loss_forces_mse / self.term_count).item()
+            aux["loss_direction"] = to_numpy(self.term_loss_direction / self.term_count).item()
+            if self.term_loss_stress > 0:
+                aux["loss_stress"] = to_numpy(self.term_loss_stress / self.term_count).item()
         if self.E_computed:
             delta_es = self.convert(self.delta_es)
             delta_es_per_atom = self.convert(self.delta_es_per_atom)

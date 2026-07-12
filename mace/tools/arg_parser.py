@@ -780,6 +780,8 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "relative_cosine",
             "huber_relative",
             "huber_relative_cosine",
+            "parallel_perp",
+            "huber_parallel_perp",
         ],
     )
     parser.add_argument(
@@ -806,6 +808,32 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         dest="swa_cosine_weight",
+    )
+    parser.add_argument(
+        "--perp_weight",
+        help="weight of the perpendicular (directional) term in parallel_perp and "
+        "huber_parallel_perp loss functions. Higher values emphasise force "
+        "direction accuracy over magnitude. Default 1.0 gives equal weight.",
+        type=float,
+        default=1.0,
+    )
+    parser.add_argument(
+        "--swa_perp_weight",
+        "--stage_two_perp_weight",
+        help="weight of the perpendicular (directional) term after starting "
+        "Stage Two (previously called swa)",
+        type=float,
+        default=1.0,
+        dest="swa_perp_weight",
+    )
+    parser.add_argument(
+        "--use_pcgrad",
+        help="use PCGrad gradient conflict resolution between forces MSE and "
+        "directional loss terms. When enabled, if cos(∇L_F, ∇L_dir) < 0, the "
+        "directional gradient is projected onto the normal plane of the forces "
+        "gradient to avoid conflicting updates.",
+        action="store_true",
+        default=False,
     )
     parser.add_argument(
         "--force_norm_alpha",

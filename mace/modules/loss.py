@@ -160,6 +160,79 @@ def mean_cosine_distance_forces(
 
 
 # ------------------------------------------------------------------------------
+# Parallel / Perpendicular Force Decomposition Loss
+# ------------------------------------------------------------------------------
+
+
+def mean_parallel_perpendicular_error_forces(
+    ref: Batch,
+    pred: TensorDict,
+    perp_weight: float = 1.0,
+    ddp: Optional[bool] = None,
+) -> torch.Tensor:
+    r"""Per-atom force loss decomposed into parallel and perpendicular components.
+
+    For each atom *i*, the predicted force is decomposed relative to the
+    reference force direction :math:`\hat{F}_{{\rm ref},i}`:
+
+    .. math::
+
+        e_{\parallel,i} &= (F_{{\rm pred},i} - F_{{\rm ref},i}) \cdot
+                           \hat{F}_{{\rm ref},i}  \quad [{\rm eV/\r{A}}]  \\
+        F_{{\rm pred},i}^{\perp} &=
+            F_{{\rm pred},i} -
+            (F_{{\rm pred},i} \cdot \hat{F}_{{\rm ref},i})
+            \hat{F}_{{\rm ref},i}                    \\
+        \mathcal{L}_i &= e_{\parallel,i}^2
+            + \lambda \cdot
+            \frac{\|F_{{\rm pred},i}^{\perp}\|^2}
+                 {\|F_{{\rm ref},i}\|^2 + \varepsilon}
+
+    The perpendicular term is normalised by :math:`\|F_{\rm ref}\|^2` so that
+    directional errors of small and large forces are penalised equally.
+    When :math:`\|F_{\rm pred}\| \approx \|F_{\rm ref}\|`,
+    :math:`\|F_{\rm pred}^{\perp}\|^2 / \|F_{\rm ref}\|^2 \approx \sin^2\theta`,
+    giving a clean geometric interpretation.
+
+    Parameters
+    ----------
+    perp_weight : float
+        :math:`\lambda` — relative weight of the perpendicular (directional)
+        term.  Higher values put more emphasis on force direction.
+    """
+    configs_weight = torch.repeat_interleave(
+        ref.weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+    configs_forces_weight = torch.repeat_interleave(
+        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+
+    F_ref = ref["forces"]  # [n_atoms, 3]
+    F_pred = pred["forces"]  # [n_atoms, 3]
+
+    ref_norm = torch.linalg.vector_norm(F_ref, ord=2, dim=-1)  # [n_atoms]
+    ref_norm_sq = ref_norm ** 2 + 1e-8  # [n_atoms], ε for numerical stability
+    ref_hat = F_ref / (ref_norm.unsqueeze(-1) + 1e-8)  # [n_atoms, 3]
+
+    # Parallel error: signed scalar along reference direction
+    delta_F = F_pred - F_ref  # [n_atoms, 3]
+    e_parallel = torch.sum(delta_F * ref_hat, dim=-1)  # [n_atoms]
+
+    # Perpendicular component of predicted force
+    F_pred_dot_ref_hat = torch.sum(F_pred * ref_hat, dim=-1, keepdim=True)
+    F_pred_perp = F_pred - F_pred_dot_ref_hat * ref_hat  # [n_atoms, 3]
+    e_perp_sq = torch.sum(F_pred_perp ** 2, dim=-1)  # [n_atoms]
+
+    # Normalised perpendicular error (≈ sin²θ when magnitudes match)
+    e_perp_norm = e_perp_sq / ref_norm_sq  # [n_atoms], dimensionless
+
+    raw_loss = configs_weight * configs_forces_weight * (
+        e_parallel ** 2 + perp_weight * e_perp_norm
+    )
+    return reduce_loss(raw_loss, ddp)
+
+
+# ------------------------------------------------------------------------------
 # Relative Forces Loss
 # ------------------------------------------------------------------------------
 
@@ -532,6 +605,27 @@ class WeightedEnergyForcesCosineLoss(torch.nn.Module):
             )
         return loss
 
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        loss_energy = self.energy_weight * weighted_mean_squared_error_energy(
+            ref, pred, ddp
+        )
+        loss_forces_mse = self.forces_weight * mean_squared_error_forces(ref, pred, ddp)
+        loss_cosine = self.cosine_weight * mean_cosine_distance_forces(ref, pred, ddp)
+        # Group MSE forces and cosine together as "forces" for PCGrad analysis
+        loss_forces = loss_forces_mse + loss_cosine
+        terms = {"energy": loss_energy, "forces": loss_forces}
+        # Also expose the directional component separately for conflict analysis
+        terms["forces_mse"] = loss_forces_mse
+        terms["direction"] = loss_cosine
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            terms["stress"] = (
+                self.stress_weight * weighted_mean_squared_stress(ref, pred, ddp)
+            )
+        return terms
+
     def __repr__(self):
         return (
             f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
@@ -600,6 +694,43 @@ class WeightedHuberEnergyForcesCosineLoss(torch.nn.Module):
                 loss_stress = reduce_loss(loss_stress, ddp)
             loss = loss + self.stress_weight * loss_stress
         return loss
+
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        loss_forces_mse = torch.nn.functional.huber_loss(
+            ref["forces"], pred["forces"], reduction=reduction, delta=self.huber_delta
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+            loss_forces_mse = reduce_loss(loss_forces_mse, ddp)
+        loss_energy = self.energy_weight * loss_energy
+        loss_forces_mse = self.forces_weight * loss_forces_mse
+        loss_cosine = self.cosine_weight * mean_cosine_distance_forces(ref, pred, ddp)
+        terms = {
+            "energy": loss_energy,
+            "forces_mse": loss_forces_mse,
+            "direction": loss_cosine,
+            "forces": loss_forces_mse + loss_cosine,
+        }
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"],
+                reduction=reduction, delta=self.huber_delta,
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            terms["stress"] = self.stress_weight * loss_stress
+        return terms
 
     def __repr__(self):
         return (
@@ -1065,6 +1196,165 @@ class WeightedHuberEnergyForcesRelativeCosineLoss(torch.nn.Module):
             f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
             f"forces_weight={self.forces_weight:.3f}, "
             f"cosine_weight={self.cosine_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f})"
+        )
+
+
+class WeightedEnergyForcesParallelPerpLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight: float = 1.0,
+        forces_weight: float = 1.0,
+        perp_weight: float = 1.0,
+        stress_weight: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+        self.perp_weight = perp_weight
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        loss_energy = weighted_mean_squared_error_energy(ref, pred, ddp)
+        loss_forces = mean_parallel_perpendicular_error_forces(
+            ref, pred, perp_weight=self.perp_weight, ddp=ddp,
+        )
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss = loss + self.stress_weight * weighted_mean_squared_stress(
+                ref, pred, ddp
+            )
+        return loss
+
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        loss_energy = self.energy_weight * weighted_mean_squared_error_energy(
+            ref, pred, ddp
+        )
+        loss_forces = self.forces_weight * mean_parallel_perpendicular_error_forces(
+            ref, pred, perp_weight=self.perp_weight, ddp=ddp,
+        )
+        terms = {"energy": loss_energy, "forces": loss_forces}
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            terms["stress"] = (
+                self.stress_weight * weighted_mean_squared_stress(ref, pred, ddp)
+            )
+        return terms
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"perp_weight={self.perp_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f})"
+        )
+
+
+class WeightedHuberEnergyForcesParallelPerpLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight: float = 1.0,
+        forces_weight: float = 1.0,
+        perp_weight: float = 1.0,
+        stress_weight: float = 0.0,
+        huber_delta: float = 0.01,
+    ) -> None:
+        super().__init__()
+        self.huber_delta = huber_delta
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+        self.perp_weight = perp_weight
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+        loss_forces = mean_parallel_perpendicular_error_forces(
+            ref, pred, perp_weight=self.perp_weight, ddp=ddp,
+        )
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"],
+                reduction=reduction, delta=self.huber_delta,
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            loss = loss + self.stress_weight * loss_stress
+        return loss
+
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+        loss_energy = self.energy_weight * loss_energy
+        loss_forces = self.forces_weight * mean_parallel_perpendicular_error_forces(
+            ref, pred, perp_weight=self.perp_weight, ddp=ddp,
+        )
+        terms = {"energy": loss_energy, "forces": loss_forces}
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"],
+                reduction=reduction, delta=self.huber_delta,
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            terms["stress"] = self.stress_weight * loss_stress
+        return terms
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"perp_weight={self.perp_weight:.3f}, "
             f"stress_weight={self.stress_weight:.3f})"
         )
 
