@@ -793,6 +793,33 @@ class WeightedEnergyForcesNormCosineLoss(torch.nn.Module):
             )
         return loss
 
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        loss_energy = self.energy_weight * weighted_mean_squared_error_energy(
+            ref, pred, ddp
+        )
+        loss_forces_mse = self.forces_weight * mean_squared_error_forces(ref, pred, ddp)
+        loss_cosine = self.cosine_weight * mean_force_norm_weighted_cosine_distance(
+            ref, pred,
+            alpha=self.force_norm_alpha,
+            decay_type=self.force_norm_decay_type,
+            ddp=ddp,
+        )
+        loss_forces = loss_forces_mse + loss_cosine
+        terms = {
+            "energy": loss_energy,
+            "forces": loss_forces,
+            "forces_mse": loss_forces_mse,
+            "direction": loss_cosine,
+        }
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            terms["stress"] = (
+                self.stress_weight * weighted_mean_squared_stress(ref, pred, ddp)
+            )
+        return terms
+
     def __repr__(self):
         return (
             f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
@@ -872,6 +899,48 @@ class WeightedHuberEnergyForcesNormCosineLoss(torch.nn.Module):
                 loss_stress = reduce_loss(loss_stress, ddp)
             loss = loss + self.stress_weight * loss_stress
         return loss
+
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        loss_forces_mse = torch.nn.functional.huber_loss(
+            ref["forces"], pred["forces"], reduction=reduction, delta=self.huber_delta
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+            loss_forces_mse = reduce_loss(loss_forces_mse, ddp)
+        loss_energy = self.energy_weight * loss_energy
+        loss_forces_mse = self.forces_weight * loss_forces_mse
+        loss_cosine = self.cosine_weight * mean_force_norm_weighted_cosine_distance(
+            ref, pred,
+            alpha=self.force_norm_alpha,
+            decay_type=self.force_norm_decay_type,
+            ddp=ddp,
+        )
+        terms = {
+            "energy": loss_energy,
+            "forces_mse": loss_forces_mse,
+            "direction": loss_cosine,
+            "forces": loss_forces_mse + loss_cosine,
+        }
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"],
+                reduction=reduction, delta=self.huber_delta,
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            terms["stress"] = self.stress_weight * loss_stress
+        return terms
 
     def __repr__(self):
         return (
@@ -1068,6 +1137,30 @@ class WeightedEnergyForcesRelativeCosineLoss(torch.nn.Module):
             )
         return loss
 
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        loss_energy = self.energy_weight * weighted_mean_squared_error_energy(
+            ref, pred, ddp
+        )
+        loss_forces_mse = self.forces_weight * mean_relative_squared_error_forces(
+            ref, pred, ddp
+        )
+        loss_cosine = self.cosine_weight * mean_cosine_distance_forces(ref, pred, ddp)
+        loss_forces = loss_forces_mse + loss_cosine
+        terms = {
+            "energy": loss_energy,
+            "forces": loss_forces,
+            "forces_mse": loss_forces_mse,
+            "direction": loss_cosine,
+        }
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            terms["stress"] = (
+                self.stress_weight * weighted_mean_squared_stress(ref, pred, ddp)
+            )
+        return terms
+
     def __repr__(self):
         return (
             f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
@@ -1190,6 +1283,41 @@ class WeightedHuberEnergyForcesRelativeCosineLoss(torch.nn.Module):
                 loss_stress = reduce_loss(loss_stress, ddp)
             loss = loss + self.stress_weight * loss_stress
         return loss
+
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+        loss_energy = self.energy_weight * loss_energy
+        loss_forces_mse = self.forces_weight * mean_relative_squared_error_forces(
+            ref, pred, ddp
+        )
+        loss_cosine = self.cosine_weight * mean_cosine_distance_forces(ref, pred, ddp)
+        terms = {
+            "energy": loss_energy,
+            "forces_mse": loss_forces_mse,
+            "direction": loss_cosine,
+            "forces": loss_forces_mse + loss_cosine,
+        }
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"],
+                reduction=reduction, delta=self.huber_delta,
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            terms["stress"] = self.stress_weight * loss_stress
+        return terms
 
     def __repr__(self):
         return (
