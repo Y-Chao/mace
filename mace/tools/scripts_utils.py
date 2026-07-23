@@ -732,6 +732,27 @@ def get_loss_fn(
             force_norm_decay_type=args.force_norm_decay_type,
             huber_delta=args.huber_delta,
         )
+    elif args.loss == "norm_cosine_adaptive":
+        loss_fn = modules.WeightedEnergyForcesNormCosineAdaptiveLoss(
+            energy_weight=args.energy_weight,
+            forces_weight=args.forces_weight,
+            cosine_weight=args.cosine_weight,
+            stress_weight=args.stress_weight,
+            force_norm_alpha=args.force_norm_alpha,
+            force_norm_decay_type=args.force_norm_decay_type,
+            cosine_gamma=args.cosine_gamma,
+        )
+    elif args.loss == "huber_norm_cosine_adaptive":
+        loss_fn = modules.WeightedHuberEnergyForcesNormCosineAdaptiveLoss(
+            energy_weight=args.energy_weight,
+            forces_weight=args.forces_weight,
+            cosine_weight=args.cosine_weight,
+            stress_weight=args.stress_weight,
+            force_norm_alpha=args.force_norm_alpha,
+            force_norm_decay_type=args.force_norm_decay_type,
+            cosine_gamma=args.cosine_gamma,
+            huber_delta=args.huber_delta,
+        )
     elif args.loss == "conditional_small":
         loss_fn = modules.WeightedEnergyForcesConditionalSmallLoss(
             energy_weight=args.energy_weight,
@@ -921,6 +942,33 @@ def get_swa(
         )
         logging.info(
             f"Stage Two (after {args.start_swa} epochs) with loss function: {loss_fn_energy}, with energy weight : {args.swa_energy_weight}, forces weight : {args.swa_forces_weight}, cosine weight : {args.swa_cosine_weight}, stress weight : {args.swa_stress_weight}, force norm alpha : {args.swa_force_norm_alpha}, decay type : {args.force_norm_decay_type} and learning rate : {args.swa_lr}"
+        )
+    elif args.loss == "norm_cosine_adaptive":
+        loss_fn_energy = modules.WeightedEnergyForcesNormCosineAdaptiveLoss(
+            energy_weight=args.swa_energy_weight,
+            forces_weight=args.swa_forces_weight,
+            cosine_weight=args.swa_cosine_weight,
+            stress_weight=args.swa_stress_weight,
+            force_norm_alpha=args.swa_force_norm_alpha,
+            force_norm_decay_type=args.force_norm_decay_type,
+            cosine_gamma=args.swa_cosine_gamma,
+        )
+        logging.info(
+            f"Stage Two (after {args.start_swa} epochs) with loss function: {loss_fn_energy}, with energy weight : {args.swa_energy_weight}, forces weight : {args.swa_forces_weight}, cosine weight : {args.swa_cosine_weight}, stress weight : {args.swa_stress_weight}, force norm alpha : {args.swa_force_norm_alpha}, decay type : {args.force_norm_decay_type}, cosine gamma : {args.swa_cosine_gamma} and learning rate : {args.swa_lr}"
+        )
+    elif args.loss == "huber_norm_cosine_adaptive":
+        loss_fn_energy = modules.WeightedHuberEnergyForcesNormCosineAdaptiveLoss(
+            energy_weight=args.swa_energy_weight,
+            forces_weight=args.swa_forces_weight,
+            cosine_weight=args.swa_cosine_weight,
+            stress_weight=args.swa_stress_weight,
+            force_norm_alpha=args.swa_force_norm_alpha,
+            force_norm_decay_type=args.force_norm_decay_type,
+            cosine_gamma=args.swa_cosine_gamma,
+            huber_delta=args.huber_delta,
+        )
+        logging.info(
+            f"Stage Two (after {args.start_swa} epochs) with loss function: {loss_fn_energy}, with energy weight : {args.swa_energy_weight}, forces weight : {args.swa_forces_weight}, cosine weight : {args.swa_cosine_weight}, stress weight : {args.swa_stress_weight}, force norm alpha : {args.swa_force_norm_alpha}, decay type : {args.force_norm_decay_type}, cosine gamma : {args.swa_cosine_gamma} and learning rate : {args.swa_lr}"
         )
     elif args.loss == "conditional_small":
         loss_fn_energy = modules.WeightedEnergyForcesConditionalSmallLoss(

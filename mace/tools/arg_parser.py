@@ -774,6 +774,8 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "huber_cosine",
             "norm_cosine",
             "huber_norm_cosine",
+            "norm_cosine_adaptive",
+            "huber_norm_cosine_adaptive",
             "conditional_small",
             "huber_conditional_small",
             "relative",
@@ -850,6 +852,27 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         type=str,
         choices=["exponential", "inverse", "sigmoid"],
         default="exponential",
+    )
+    parser.add_argument(
+        "--cosine_gamma",
+        help="gamma exponent for adaptive norm-cosine loss "
+        "(norm_cosine_adaptive, huber_norm_cosine_adaptive). "
+        "Atoms with high cosine similarity (already well-aligned) are "
+        "down-weighted by (1-cos)^gamma, multiplying the base cosine "
+        "distance to give L_i = f(|F|) * (1-cos)^(1+gamma). "
+        "gamma=0 recovers the non-adaptive norm_cosine loss. "
+        "Default 1.0 gives ~70x gradient ratio between cos=0.3 and cos=0.99.",
+        type=float,
+        default=1.0,
+    )
+    parser.add_argument(
+        "--swa_cosine_gamma",
+        "--stage_two_cosine_gamma",
+        help="gamma exponent for adaptive norm-cosine loss after starting "
+        "Stage Two (previously called swa)",
+        type=float,
+        default=1.0,
+        dest="swa_cosine_gamma",
     )
     parser.add_argument(
         "--swa_force_norm_alpha",

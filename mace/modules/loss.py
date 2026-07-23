@@ -377,6 +377,99 @@ def mean_force_norm_weighted_cosine_distance(
 
 
 # ------------------------------------------------------------------------------
+# Adaptive Force-Norm-Weighted Cosine Distance
+#   w_i = f(||F_ref||) × (1 − cos)^(1+γ)
+# ------------------------------------------------------------------------------
+
+
+def mean_force_norm_adaptive_cosine_distance(
+    ref: Batch,
+    pred: TensorDict,
+    alpha: float = 1.0,
+    decay_type: str = "exponential",
+    gamma: float = 1.0,
+    ddp: Optional[bool] = None,
+) -> torch.Tensor:
+    r"""Per-atom cosine distance with adaptive weighting based on alignment quality.
+
+    Extends ``mean_force_norm_weighted_cosine_distance`` by additionally
+    down-weighting atoms whose force direction is **already well aligned**.
+    The modulation weight for atom *i* is:
+
+    .. math::
+
+        w_i = f(\|F_{\text{ref},i}\|) \cdot (1 - \cos_i)^\gamma
+
+    where :math:`f` is the force-norm modulation (exponential, inverse, or
+    sigmoid) and :math:`\gamma \ge 0` controls how aggressively the loss
+    suppresses gradients for well-aligned atoms.
+
+    The per-atom loss is then:
+
+    .. math::
+
+        \mathcal{L}_i = f(\|F_{\text{ref},i}\|) \cdot (1 - \cos_i)^{1+\gamma}
+
+    **Motivation** (analogous to focal loss):
+
+    - When :math:`\cos_i \approx 0.99` (already well-aligned), the atom
+      contributes little gradient regardless of :math:`\|F_{\text{ref}}\|`.
+    - When :math:`\cos_i \approx 0.3` (poorly aligned), the atom retains
+      nearly full weight.
+    - :math:`\gamma = 0` recovers the original ``norm_cosine`` behaviour.
+
+    Parameters
+    ----------
+    alpha : float
+        Controls the decay rate of the force-norm modulation :math:`f`.
+    decay_type : str
+        One of ``"exponential"``, ``"inverse"``, or ``"sigmoid"``.
+    gamma : float
+        Exponent :math:`\gamma \ge 0` on the :math:`(1-\cos)` factor.
+        Higher values more aggressively suppress well-aligned atoms.
+        Default 1.0 gives a 70× gradient ratio between cos=0.3 and cos=0.99.
+    """
+    configs_weight = torch.repeat_interleave(
+        ref.weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+    configs_forces_weight = torch.repeat_interleave(
+        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+
+    cos_sim = torch.nn.functional.cosine_similarity(
+        pred["forces"], ref["forces"], dim=-1
+    )  # [n_atoms]; built-in eps guards zero-magnitude forces
+
+    # Per-atom reference force norm
+    ref_norm = torch.linalg.vector_norm(
+        ref["forces"], ord=2, dim=-1
+    )  # [n_atoms]
+
+    # Force-norm modulation f(||F_ref||) — same as the non-adaptive version
+    if decay_type == "exponential":
+        modulation = torch.exp(-alpha * ref_norm)  # [n_atoms]
+    elif decay_type == "inverse":
+        modulation = 1.0 / (1.0 + alpha * ref_norm)  # [n_atoms]
+    elif decay_type == "sigmoid":
+        c = 1.0 / (alpha + 1e-8)
+        modulation = 2.0 * torch.sigmoid(alpha * (c - ref_norm))  # [n_atoms]
+    else:
+        raise ValueError(
+            f"Unknown force_norm_decay_type: '{decay_type}'. "
+            "Expected one of: exponential, inverse, sigmoid."
+        )
+
+    # Cosine distance with adaptive exponent: (1 - cos)^(1 + gamma)
+    cos_dist = (1.0 - cos_sim).clamp(min=1e-8)  # [n_atoms], ε for stability
+    cos_dist_pow = cos_dist ** (1.0 + gamma)  # [n_atoms]
+
+    raw_loss = (
+        modulation * configs_weight * configs_forces_weight * cos_dist_pow
+    )
+    return reduce_loss(raw_loss, ddp)
+
+
+# ------------------------------------------------------------------------------
 # Conditional Losses for Forces
 # ------------------------------------------------------------------------------
 
@@ -950,6 +1043,157 @@ class WeightedHuberEnergyForcesNormCosineLoss(torch.nn.Module):
             f"stress_weight={self.stress_weight:.3f}, "
             f"force_norm_alpha={self.force_norm_alpha:.3f}, "
             f"force_norm_decay_type={self.force_norm_decay_type})"
+        )
+
+
+class WeightedEnergyForcesNormCosineAdaptiveLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight=1.0,
+        forces_weight=1.0,
+        cosine_weight=1.0,
+        stress_weight=0.0,
+        force_norm_alpha=1.0,
+        force_norm_decay_type="exponential",
+        cosine_gamma=1.0,
+    ) -> None:
+        super().__init__()
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "cosine_weight",
+            torch.tensor(cosine_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+        self.force_norm_alpha = force_norm_alpha
+        self.force_norm_decay_type = force_norm_decay_type
+        self.cosine_gamma = cosine_gamma
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        loss_energy = weighted_mean_squared_error_energy(ref, pred, ddp)
+        loss_forces = mean_squared_error_forces(ref, pred, ddp)
+        loss_cosine = mean_force_norm_adaptive_cosine_distance(
+            ref, pred,
+            alpha=self.force_norm_alpha,
+            decay_type=self.force_norm_decay_type,
+            gamma=self.cosine_gamma,
+            ddp=ddp,
+        )
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+            + self.cosine_weight * loss_cosine
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss = loss + self.stress_weight * weighted_mean_squared_stress(
+                ref, pred, ddp
+            )
+        return loss
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"cosine_weight={self.cosine_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f}, "
+            f"force_norm_alpha={self.force_norm_alpha:.3f}, "
+            f"force_norm_decay_type={self.force_norm_decay_type}, "
+            f"cosine_gamma={self.cosine_gamma:.3f})"
+        )
+
+
+class WeightedHuberEnergyForcesNormCosineAdaptiveLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight=1.0,
+        forces_weight=1.0,
+        cosine_weight=1.0,
+        stress_weight=0.0,
+        force_norm_alpha=1.0,
+        force_norm_decay_type="exponential",
+        cosine_gamma=1.0,
+        huber_delta=0.01,
+    ) -> None:
+        super().__init__()
+        self.huber_delta = huber_delta
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "cosine_weight",
+            torch.tensor(cosine_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+        self.force_norm_alpha = force_norm_alpha
+        self.force_norm_decay_type = force_norm_decay_type
+        self.cosine_gamma = cosine_gamma
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        loss_forces = torch.nn.functional.huber_loss(
+            ref["forces"], pred["forces"], reduction=reduction, delta=self.huber_delta
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+            loss_forces = reduce_loss(loss_forces, ddp)
+        loss_cosine = mean_force_norm_adaptive_cosine_distance(
+            ref, pred,
+            alpha=self.force_norm_alpha,
+            decay_type=self.force_norm_decay_type,
+            gamma=self.cosine_gamma,
+            ddp=ddp,
+        )
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+            + self.cosine_weight * loss_cosine
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"], reduction=reduction, delta=self.huber_delta
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            loss = loss + self.stress_weight * loss_stress
+        return loss
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"cosine_weight={self.cosine_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f}, "
+            f"force_norm_alpha={self.force_norm_alpha:.3f}, "
+            f"force_norm_decay_type={self.force_norm_decay_type}, "
+            f"cosine_gamma={self.cosine_gamma:.3f})"
         )
 
 
