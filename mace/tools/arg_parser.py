@@ -784,6 +784,8 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
             "huber_relative_cosine",
             "parallel_perp",
             "huber_parallel_perp",
+            "adaptive",
+            "huber_adaptive",
         ],
     )
     parser.add_argument(
@@ -839,18 +841,21 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--force_norm_alpha",
-        help="alpha parameter for force-norm-weighted cosine loss (norm_cosine, "
-        "huber_norm_cosine). Controls the decay rate of the per-atom modulation "
-        "based on the reference force norm ||F_ref||: small forces → amplified "
-        "cosine weight; large forces → suppressed. Higher alpha = faster decay.",
+        help="alpha parameter for force-norm-weighted losses (norm_cosine, "
+        "huber_norm_cosine, adaptive, huber_adaptive). Controls the decay rate "
+        "of the per-atom modulation based on the reference force norm ||F_ref||: "
+        "small forces → amplified weight; large forces → suppressed. "
+        "Higher alpha = faster decay.",
         type=float,
         default=1.0,
     )
     parser.add_argument(
         "--force_norm_decay_type",
-        help="decay function for force-norm-weighted cosine modulation",
+        help="modulation function for force-norm-weighted losses. "
+        "'baseline' keeps large forces at weight 1 and boosts small forces "
+        "by up to 1 + beta (see --force_norm_beta/--force_norm_sigma)",
         type=str,
-        choices=["exponential", "inverse", "sigmoid"],
+        choices=["exponential", "inverse", "sigmoid", "baseline"],
         default="exponential",
     )
     parser.add_argument(
@@ -866,6 +871,14 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         default=1.0,
     )
     parser.add_argument(
+        "--force_norm_beta",
+        help="beta parameter for the baseline force-norm modulation: "
+        "w_i = 1 + beta * exp(-(||F_ref_i||/sigma)^2). Boosts small forces "
+        "by up to 1 + beta while large forces keep weight 1.",
+        type=float,
+        default=1.0,
+    )
+    parser.add_argument(
         "--swa_cosine_gamma",
         "--stage_two_cosine_gamma",
         help="gamma exponent for adaptive norm-cosine loss after starting "
@@ -875,12 +888,35 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
         dest="swa_cosine_gamma",
     )
     parser.add_argument(
+        "--force_norm_sigma",
+        help="sigma parameter for the baseline force-norm modulation "
+        "(eV/A): width of the Gaussian boost around ||F_ref|| = 0.",
+        type=float,
+        default=1.0,
+    )
+    parser.add_argument(
         "--swa_force_norm_alpha",
         "--stage_two_force_norm_alpha",
-        help="alpha parameter for force-norm-weighted cosine loss after starting Stage Two (previously called swa)",
+        help="alpha parameter for force-norm-weighted losses after starting Stage Two (previously called swa)",
         type=float,
         default=1.0,
         dest="swa_force_norm_alpha",
+    )
+    parser.add_argument(
+        "--swa_force_norm_beta",
+        "--stage_two_force_norm_beta",
+        help="beta parameter for the baseline force-norm modulation after starting Stage Two (previously called swa)",
+        type=float,
+        default=1.0,
+        dest="swa_force_norm_beta",
+    )
+    parser.add_argument(
+        "--swa_force_norm_sigma",
+        "--stage_two_force_norm_sigma",
+        help="sigma parameter for the baseline force-norm modulation after starting Stage Two (previously called swa)",
+        type=float,
+        default=1.0,
+        dest="swa_force_norm_sigma",
     )
     parser.add_argument(
         "--energy_weight", help="weight of energy loss", type=float, default=1.0

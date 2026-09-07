@@ -311,6 +311,46 @@ def weighted_mean_squared_error_polarizability(
 # ------------------------------------------------------------------------------
 
 
+def _force_norm_modulation(
+    force_norm: torch.Tensor,
+    alpha: float,
+    decay_type: str,
+    beta: float = 1.0,
+    sigma: float = 1.0,
+) -> torch.Tensor:
+    """Per-atom modulation weight as a function of the reference force norm.
+
+    exponential:  w_i = exp(-alpha * ||F_ref_i||)
+    inverse:      w_i = 1 / (1 + alpha * ||F_ref_i||)
+    sigmoid:      w_i = 2 * sigmoid(alpha * (1/alpha - ||F_ref_i||))
+    baseline:     w_i = 1 + beta * exp(-(||F_ref_i|| / sigma)^2)
+
+    The first three forms amplify small reference forces and suppress large
+    ones. The ``baseline`` form instead keeps large forces at weight 1
+    (standard MSE behaviour) and boosts small forces by up to ``1 + beta``;
+    ``alpha`` is unused in that case. Shared by the force-norm-weighted
+    cosine loss and the adaptive force-norm-weighted force losses.
+    """
+    if decay_type == "exponential":
+        modulation = torch.exp(-alpha * force_norm)  # [n_atoms]
+    elif decay_type == "inverse":
+        modulation = 1.0 / (1.0 + alpha * force_norm)  # [n_atoms]
+    elif decay_type == "sigmoid":
+        # sigmoid centred at c=1/α with steepness α
+        c = 1.0 / (alpha + 1e-8)
+        modulation = 2.0 * torch.sigmoid(alpha * (c - force_norm))  # [n_atoms]
+    elif decay_type == "baseline":
+        modulation = 1.0 + beta * torch.exp(
+            -torch.square(force_norm / sigma)
+        )  # [n_atoms]
+    else:
+        raise ValueError(
+            f"Unknown force_norm_decay_type: '{decay_type}'. "
+            "Expected one of: exponential, inverse, sigmoid, baseline."
+        )
+    return modulation
+
+
 def mean_force_norm_weighted_cosine_distance(
     ref: Batch,
     pred: TensorDict,
@@ -356,19 +396,7 @@ def mean_force_norm_weighted_cosine_distance(
     )  # [n_atoms]
 
     # Compute modulation weight based on decay type
-    if decay_type == "exponential":
-        modulation = torch.exp(-alpha * ref_norm)  # [n_atoms]
-    elif decay_type == "inverse":
-        modulation = 1.0 / (1.0 + alpha * ref_norm)  # [n_atoms]
-    elif decay_type == "sigmoid":
-        # sigmoid centred at c=1/α with steepness α
-        c = 1.0 / (alpha + 1e-8)
-        modulation = 2.0 * torch.sigmoid(alpha * (c - ref_norm))  # [n_atoms]
-    else:
-        raise ValueError(
-            f"Unknown force_norm_decay_type: '{decay_type}'. "
-            "Expected one of: exponential, inverse, sigmoid."
-        )
+    modulation = _force_norm_modulation(ref_norm, alpha, decay_type)  # [n_atoms]
 
     raw_loss = (
         modulation * configs_weight * configs_forces_weight * (1.0 - cos_sim)
@@ -466,6 +494,107 @@ def mean_force_norm_adaptive_cosine_distance(
     raw_loss = (
         modulation * configs_weight * configs_forces_weight * cos_dist_pow
     )
+    return reduce_loss(raw_loss, ddp)
+
+
+# ------------------------------------------------------------------------------
+# Force-Norm-Weighted Squared Error (adaptive per-atom force loss)
+# ------------------------------------------------------------------------------
+
+
+def mean_force_norm_weighted_squared_error_forces(
+    ref: Batch,
+    pred: TensorDict,
+    alpha: float = 1.0,
+    decay_type: str = "exponential",
+    beta: float = 1.0,
+    sigma: float = 1.0,
+    ddp: Optional[bool] = None,
+) -> torch.Tensor:
+    r"""Per-atom squared force error modulated by the reference force norm.
+
+    The modulation weight for atom *i* depends on the reference force magnitude
+    :math:`\|F_{\text{ref},i}\|` and takes the same forms as the
+    force-norm-weighted cosine loss (see :func:`_force_norm_modulation`):
+
+        exponential:   w_i = exp(-α · ‖F_ref_i‖)
+        inverse:       w_i = 1 / (1 + α · ‖F_ref_i‖)
+        sigmoid:       w_i = 2 · σ(α · (c − ‖F_ref_i‖))
+        baseline:      w_i = 1 + β · exp(−(‖F_ref_i‖/σ)²)
+
+    The per-atom loss is then:
+
+        loss_i = w_i · (1/3) · ‖F_pred_i − F_ref_i‖²
+
+    Standard force MSE is dominated by atoms with large reference forces; the
+    contribution of a small-force atom vanishes with ‖δF‖², so its absolute
+    error (and the directional information encoded in the vector error) is
+    effectively ignored. The decay forms amplify small-force errors and
+    suppress large-force ones, mirroring
+    ``mean_force_norm_weighted_cosine_distance`` but acting on the force
+    magnitude error itself. The ``baseline`` form instead keeps large forces
+    at their standard MSE weight of 1 and boosts small forces by up to
+    ``1 + β`` (β and σ set the boost height and width; α is unused).
+
+    With α = 0 (decay forms) or β = 0 (baseline form) the modulation is
+    identically 1 and the loss reduces to the plain per-component force MSE,
+    aggregated with the usual config- / forces-weight and DDP-aware reduction.
+    """
+    configs_weight = torch.repeat_interleave(
+        ref.weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+    configs_forces_weight = torch.repeat_interleave(
+        ref.forces_weight, ref.ptr[1:] - ref.ptr[:-1]
+    )  # [n_atoms]
+
+    ref_norm = torch.linalg.vector_norm(
+        ref["forces"], ord=2, dim=-1
+    )  # [n_atoms]
+    modulation = _force_norm_modulation(
+        ref_norm, alpha, decay_type, beta=beta, sigma=sigma
+    )  # [n_atoms]
+
+    # Mean over the 3 components so that the per-atom error has the same
+    # scale as the plain per-component MSE when modulation == 1
+    err_sq = torch.mean(
+        torch.square(ref["forces"] - pred["forces"]), dim=-1
+    )  # [n_atoms]
+
+    raw_loss = modulation * configs_weight * configs_forces_weight * err_sq
+    return reduce_loss(raw_loss, ddp)
+
+
+def mean_force_norm_weighted_huber_forces(
+    ref_forces: torch.Tensor,
+    pred_forces: torch.Tensor,
+    alpha: float = 1.0,
+    decay_type: str = "exponential",
+    beta: float = 1.0,
+    sigma: float = 1.0,
+    huber_delta: float = 0.01,
+    ddp: Optional[bool] = None,
+) -> torch.Tensor:
+    r"""Per-atom Huber force loss modulated by the reference force norm.
+
+    Same force-norm modulation as
+    :func:`mean_force_norm_weighted_squared_error_forces`, applied to the
+    per-atom mean of the element-wise Huber loss (with delta ``huber_delta``)
+    instead of the squared error. With α = 0 (decay forms) or β = 0
+    (baseline form) this reduces to the plain element-wise Huber loss.
+    """
+    ref_norm = torch.linalg.vector_norm(
+        ref_forces, ord=2, dim=-1
+    )  # [n_atoms]
+    modulation = _force_norm_modulation(
+        ref_norm, alpha, decay_type, beta=beta, sigma=sigma
+    )  # [n_atoms]
+
+    huber = torch.nn.functional.huber_loss(
+        ref_forces, pred_forces, reduction="none", delta=huber_delta
+    )  # [n_atoms, 3]
+    huber_per_atom = torch.mean(huber, dim=-1)  # [n_atoms]
+
+    raw_loss = modulation * huber_per_atom
     return reduce_loss(raw_loss, ddp)
 
 
@@ -1194,6 +1323,208 @@ class WeightedHuberEnergyForcesNormCosineAdaptiveLoss(torch.nn.Module):
             f"force_norm_alpha={self.force_norm_alpha:.3f}, "
             f"force_norm_decay_type={self.force_norm_decay_type}, "
             f"cosine_gamma={self.cosine_gamma:.3f})"
+        )
+
+
+class WeightedEnergyForcesAdaptiveLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight=1.0,
+        forces_weight=1.0,
+        stress_weight=0.0,
+        force_norm_alpha=1.0,
+        force_norm_decay_type="exponential",
+        force_norm_beta=1.0,
+        force_norm_sigma=1.0,
+    ) -> None:
+        super().__init__()
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+        self.force_norm_alpha = force_norm_alpha
+        self.force_norm_decay_type = force_norm_decay_type
+        self.force_norm_beta = force_norm_beta
+        self.force_norm_sigma = force_norm_sigma
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        loss_energy = weighted_mean_squared_error_energy(ref, pred, ddp)
+        loss_forces = mean_force_norm_weighted_squared_error_forces(
+            ref, pred,
+            alpha=self.force_norm_alpha,
+            decay_type=self.force_norm_decay_type,
+            beta=self.force_norm_beta,
+            sigma=self.force_norm_sigma,
+            ddp=ddp,
+        )
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss = loss + self.stress_weight * weighted_mean_squared_stress(
+                ref, pred, ddp
+            )
+        return loss
+
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        loss_energy = self.energy_weight * weighted_mean_squared_error_energy(
+            ref, pred, ddp
+        )
+        loss_forces = (
+            self.forces_weight
+            * mean_force_norm_weighted_squared_error_forces(
+                ref, pred,
+                alpha=self.force_norm_alpha,
+                decay_type=self.force_norm_decay_type,
+                beta=self.force_norm_beta,
+                sigma=self.force_norm_sigma,
+                ddp=ddp,
+            )
+        )
+        terms = {"energy": loss_energy, "forces": loss_forces}
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            terms["stress"] = (
+                self.stress_weight * weighted_mean_squared_stress(ref, pred, ddp)
+            )
+        return terms
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f}, "
+            f"force_norm_alpha={self.force_norm_alpha:.3f}, "
+            f"force_norm_decay_type={self.force_norm_decay_type}, "
+            f"force_norm_beta={self.force_norm_beta:.3f}, "
+            f"force_norm_sigma={self.force_norm_sigma:.3f})"
+        )
+
+
+class WeightedHuberEnergyForcesAdaptiveLoss(torch.nn.Module):
+    def __init__(
+        self,
+        energy_weight=1.0,
+        forces_weight=1.0,
+        stress_weight=0.0,
+        force_norm_alpha=1.0,
+        force_norm_decay_type="exponential",
+        force_norm_beta=1.0,
+        force_norm_sigma=1.0,
+        huber_delta=0.01,
+    ) -> None:
+        super().__init__()
+        self.huber_delta = huber_delta
+        self.register_buffer(
+            "energy_weight",
+            torch.tensor(energy_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "forces_weight",
+            torch.tensor(forces_weight, dtype=torch.get_default_dtype()),
+        )
+        self.register_buffer(
+            "stress_weight",
+            torch.tensor(stress_weight, dtype=torch.get_default_dtype()),
+        )
+        self.force_norm_alpha = force_norm_alpha
+        self.force_norm_decay_type = force_norm_decay_type
+        self.force_norm_beta = force_norm_beta
+        self.force_norm_sigma = force_norm_sigma
+
+    def forward(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> torch.Tensor:
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+        loss_forces = mean_force_norm_weighted_huber_forces(
+            ref["forces"], pred["forces"],
+            alpha=self.force_norm_alpha,
+            decay_type=self.force_norm_decay_type,
+            beta=self.force_norm_beta,
+            sigma=self.force_norm_sigma,
+            huber_delta=self.huber_delta,
+            ddp=ddp,
+        )
+        loss = (
+            self.energy_weight * loss_energy
+            + self.forces_weight * loss_forces
+        )
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"],
+                reduction=reduction, delta=self.huber_delta,
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            loss = loss + self.stress_weight * loss_stress
+        return loss
+
+    def get_terms(
+        self, ref: Batch, pred: TensorDict, ddp: Optional[bool] = None
+    ) -> dict:
+        """Return individual loss terms for PCGrad and monitoring."""
+        num_atoms = ref.ptr[1:] - ref.ptr[:-1]
+        reduction = "none" if ddp else "mean"
+        loss_energy = torch.nn.functional.huber_loss(
+            ref["energy"] / num_atoms,
+            pred["energy"] / num_atoms,
+            reduction=reduction,
+            delta=self.huber_delta,
+        )
+        if ddp:
+            loss_energy = reduce_loss(loss_energy, ddp)
+        loss_energy = self.energy_weight * loss_energy
+        loss_forces = self.forces_weight * mean_force_norm_weighted_huber_forces(
+            ref["forces"], pred["forces"],
+            alpha=self.force_norm_alpha,
+            decay_type=self.force_norm_decay_type,
+            beta=self.force_norm_beta,
+            sigma=self.force_norm_sigma,
+            huber_delta=self.huber_delta,
+            ddp=ddp,
+        )
+        terms = {"energy": loss_energy, "forces": loss_forces}
+        if pred.get("stress") is not None and ref["stress"] is not None:
+            loss_stress = torch.nn.functional.huber_loss(
+                ref["stress"], pred["stress"],
+                reduction=reduction, delta=self.huber_delta,
+            )
+            if ddp:
+                loss_stress = reduce_loss(loss_stress, ddp)
+            terms["stress"] = self.stress_weight * loss_stress
+        return terms
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(energy_weight={self.energy_weight:.3f}, "
+            f"forces_weight={self.forces_weight:.3f}, "
+            f"stress_weight={self.stress_weight:.3f}, "
+            f"force_norm_alpha={self.force_norm_alpha:.3f}, "
+            f"force_norm_decay_type={self.force_norm_decay_type}, "
+            f"force_norm_beta={self.force_norm_beta:.3f}, "
+            f"force_norm_sigma={self.force_norm_sigma:.3f})"
         )
 
 
